@@ -36,10 +36,14 @@ EthnoCoder —— 定性研究智能编码助手（Streamlit 网页版）
 
 import io
 import json
+import os
+import tempfile
 
 import pandas as pd
 import streamlit as st
 from openai import OpenAI
+from pypdf import PdfReader
+from docx import Document
 
 # ---------------------------------------------------------------------------
 # Streamlit 规定：set_page_config 必须是本脚本里第一个 Streamlit 命令，
@@ -57,7 +61,7 @@ st.set_page_config(
 # ===========================================================================
 
 
-def build_system_prompt() -> str:
+def build_system_prompt(output_language: str) -> str:
     """
     构造系统提示词（System Prompt）。
 
@@ -65,6 +69,15 @@ def build_system_prompt() -> str:
     这里要求模型扮演严谨的社会学研究助手，对访谈稿做「开放式编码」，
     并且只返回一个合法的 JSON 对象（与 response_format=json_object 配套）。
     """
+    # 根据用户在页面选择的输出语言，生成对应的语言约束文案
+    if output_language == "English":
+        language_rule = "5. Language must be consistent: output everything in English only; do not mix Chinese and English.\n"
+        translation_rule = "6. If the source text contains Chinese expressions, translate them into natural English while preserving meaning before filling the four fields.\n"
+    else:
+        # 默认使用中文
+        language_rule = "5. 语言必须统一：本次输出全部使用中文，不要出现中英混杂。\n"
+        translation_rule = "6. 若访谈原文含英文术语，请在不改变意义前提下翻译为中文后再写入四个字段。\n"
+
     return (
         "你将作为一名严谨的社会学定性研究助手，负责对访谈文本进行「开放式编码」（Open Coding）。\n"
         "任务要求：\n"
@@ -78,12 +91,16 @@ def build_system_prompt() -> str:
         '     "Open_Code"：对该意义单元的抽象开放式概念标签。\n'
         '     "Emotion"：情感极性，例如「积极」「中性」「消极」。\n'
         '     "Rationale"：一句话（约 30 字以内）说明编码理由。\n'
-        "示例结构："
-        '{"data":[{"Meaning_Unit":"...","Open_Code":"...","Emotion":"...","Rationale":"..."}]}\n'
+        + language_rule
+        + translation_rule
+        + "示例结构：\n"
+        + '{"data":[{"Meaning_Unit":"...","Open_Code":"...","Emotion":"...","Rationale":"..."}]}\n'
     )
 
 
-def run_deepseek_open_coding(api_key: str, interview_text: str) -> pd.DataFrame:
+def run_deepseek_open_coding(
+    api_key: str, interview_text: str, output_language: str
+) -> pd.DataFrame:
     """
     调用 DeepSeek API，完成开放式编码，并返回整理好的 DataFrame。
 
@@ -111,7 +128,7 @@ def run_deepseek_open_coding(api_key: str, interview_text: str) -> pd.DataFrame:
         timeout=120.0,
     )
 
-    system_prompt = build_system_prompt()
+    system_prompt = build_system_prompt(output_language)
 
     # Chat Completions：一条系统消息 + 一条用户消息（访谈正文）
     completion = client.chat.completions.create(
@@ -165,6 +182,134 @@ def dataframe_to_csv_bytes(df: pd.DataFrame) -> bytes:
     return buffer.getvalue()
 
 
+def extract_text_from_uploaded_file(uploaded_file) -> str:
+    """
+    将用户上传文件统一提取为“纯文本字符串”。
+
+    已支持格式：
+    - txt：按多种常见编码尝试解码（utf-8 / utf-8-sig / gbk / gb18030）
+    - docx：使用 python-docx 逐段提取
+    - pdf：使用 pypdf 逐页提取
+    - doc：尝试通过 Windows 本机 Word（COM 自动化）读取
+
+    返回：
+        提取后的文本（str）
+
+    异常：
+        ValueError：当格式不支持或提取失败时，抛出可直接给用户看的中文错误信息。
+    """
+    filename = uploaded_file.name or ""
+    ext = os.path.splitext(filename)[1].lower()
+    file_bytes = uploaded_file.getvalue()
+
+    # ---------- 1) txt：纯文本 ----------
+    if ext == ".txt":
+        for enc in ("utf-8", "utf-8-sig", "gb18030", "gbk"):
+            try:
+                return file_bytes.decode(enc)
+            except UnicodeDecodeError:
+                continue
+        raise ValueError(
+            "TXT 文件编码无法识别。请将文件另存为 UTF-8 编码后重试。"
+        )
+
+    # ---------- 2) docx：Word 新版 ----------
+    if ext == ".docx":
+        try:
+            with tempfile.NamedTemporaryFile(delete=False, suffix=".docx") as tmp:
+                tmp.write(file_bytes)
+                tmp_path = tmp.name
+            doc = Document(tmp_path)
+            paragraphs = [p.text for p in doc.paragraphs if p.text and p.text.strip()]
+            return "\n".join(paragraphs)
+        except Exception as e:
+            raise ValueError(f"DOCX 解析失败：{e}") from e
+        finally:
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
+
+    # ---------- 3) pdf ----------
+    if ext == ".pdf":
+        try:
+            reader = PdfReader(io.BytesIO(file_bytes))
+            pages = []
+            for page in reader.pages:
+                pages.append(page.extract_text() or "")
+            return "\n".join(pages)
+        except Exception as e:
+            raise ValueError(f"PDF 解析失败：{e}") from e
+
+    # ---------- 4) doc：Word 旧版 ----------
+    if ext == ".doc":
+        # 说明：.doc 是二进制旧格式，纯 Python 库稳定提取难度较高。
+        # 这里优先尝试 Windows + 本机 Word 的 COM 自动化读取（需安装 Word + pywin32）。
+        try:
+            import win32com.client  # type: ignore
+        except Exception as e:
+            raise ValueError(
+                "当前环境暂不支持 .doc 自动解析。建议先把 .doc 另存为 .docx 或 .txt 再上传。"
+                f"（若需直读 .doc，请安装 pywin32 并确保本机安装了 Word。详细错误：{e}）"
+            ) from e
+
+        word = None
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(delete=False, suffix=".doc") as tmp:
+                tmp.write(file_bytes)
+                tmp_path = tmp.name
+            word = win32com.client.Dispatch("Word.Application")
+            word.Visible = False
+            doc = word.Documents.Open(tmp_path)
+            text = doc.Content.Text
+            doc.Close(False)
+            return text or ""
+        except Exception as e:
+            raise ValueError(
+                "DOC 解析失败。建议先在 Word 里另存为 .docx 后上传。"
+                f"详细错误：{e}"
+            ) from e
+        finally:
+            try:
+                if word is not None:
+                    word.Quit()
+            except Exception:
+                pass
+            try:
+                if tmp_path:
+                    os.remove(tmp_path)
+            except Exception:
+                pass
+
+    raise ValueError("暂不支持该文件格式，请上传 .txt / .doc / .docx / .pdf 文件。")
+
+
+def detect_source_language(text: str) -> str:
+    """
+    对原稿做非常轻量的语言检测（中文/英文），用于给用户提供默认建议。
+
+    规则说明（启发式）：
+    - 统计中文字符数量（Unicode 基本汉字区）
+    - 统计英文字符数量（A-Z / a-z）
+    - 哪个更多，就建议哪个作为输出语言
+
+    返回：
+        "中文" 或 "English"
+    """
+    zh_count = 0
+    en_count = 0
+    for ch in text:
+        if "\u4e00" <= ch <= "\u9fff":
+            zh_count += 1
+        elif ("a" <= ch <= "z") or ("A" <= ch <= "Z"):
+            en_count += 1
+
+    if en_count > zh_count:
+        return "English"
+    return "中文"
+
+
 # ===========================================================================
 # 页面主体：布局、侧边栏、上传、按钮、结果展示与下载
 # ===========================================================================
@@ -177,7 +322,7 @@ def main():
     st.title("💡 EthnoCoder 智能编码助手")
     st.markdown(
         """
-**EthnoCoder** 面向质性研究中的「开放式编码」环节：您上传访谈稿（.txt），
+**EthnoCoder** 面向质性研究中的「开放式编码」环节：您上传访谈稿（.txt/.doc/.docx/.pdf），
 由大模型协助拆分为意义单元，并给出概念标签、情感极性与简要学理说明。
 结果以表格呈现，并可一键下载为 `codebook.csv`，便于在 NVivo、Excel 或论文中继续整理。
 
@@ -199,25 +344,38 @@ def main():
         help="来自 DeepSeek 开放平台；请勿分享给他人。",
     )
 
-    # ---------- 主区域：上传访谈稿（仅限 .txt）----------
+    # ---------- 主区域：上传访谈稿（支持 txt/doc/docx/pdf）----------
     st.subheader("1. 上传访谈文本")
     uploaded = st.file_uploader(
-        label="选择 .txt 格式的访谈稿",
-        type=["txt"],  # 只允许扩展名为 txt 的文件，减少误传 Word/PDF
-        help="请先将访谈记录保存为 UTF-8 编码的纯文本文件再上传。",
+        label="选择访谈稿文件（支持 .txt / .doc / .docx / .pdf）",
+        type=["txt", "doc", "docx", "pdf"],
+        help="系统会自动提取文本内容；若 .doc 提取失败，建议先另存为 .docx 再上传。",
     )
 
-    # 若用户已选择文件，则按 UTF-8 解码为 Python 字符串（即「文本」）
+    # 若用户已选择文件，则自动提取文本为 Python 字符串（即「文本」）
     interview_text = None
     if uploaded is not None:
         try:
-            # getvalue() 得到字节串；decode("utf-8") 得到 str
-            interview_text = uploaded.getvalue().decode("utf-8")
-        except UnicodeDecodeError:
-            st.error(
-                "该文件无法按 **UTF-8** 解码。请用记事本、VS Code 等将访谈稿「另存为」UTF-8 编码的 .txt 后再试。"
-            )
+            interview_text = extract_text_from_uploaded_file(uploaded)
+        except ValueError as e:
+            st.error(str(e))
             interview_text = None
+
+    # ---------- 语言检测 + 用户选择输出语言 ----------
+    st.subheader("2. 选择输出语言")
+    detected_language = "中文"
+    if interview_text and interview_text.strip():
+        detected_language = detect_source_language(interview_text)
+        st.caption(f"系统检测：原稿主要语言倾向为 **{detected_language}**（你可以手动修改）")
+
+    language_options = ["中文", "English"]
+    default_idx = 0 if detected_language == "中文" else 1
+    output_language = st.selectbox(
+        "请选择编码结果输出语言",
+        options=language_options,
+        index=default_idx,
+        help="系统会先自动判断原稿主语言，并给出默认建议；你也可以手动切换。",
+    )
 
     # ---------- 判断是否具备「开始编码」的条件 ----------
     has_key = bool(api_key_input and api_key_input.strip())
@@ -227,30 +385,32 @@ def main():
     if not has_key:
         st.sidebar.caption("请先填写 API Key。")
     if not has_file:
-        st.info("请先上传 `.txt` 访谈稿。")
+        st.info("请先上传支持格式的访谈稿（.txt / .doc / .docx / .pdf）。")
     elif interview_text is not None and len(interview_text.strip()) == 0:
         st.warning("上传的文件内容为空，请检查文件后重新上传。")
         can_run = False
 
-    st.subheader("2. 开始分析")
+    st.subheader("3. 开始分析")
     # 主按钮：Streamlit 1.12 等旧版不支持 use_container_width（按钮全宽），故不传入该参数。
     # 新版支持 disabled 时，条件未满足则灰色不可点；旧版无 disabled 时，点后会用下方 warning 提示。
     # 说明：你的环境是 Streamlit 1.12，st.button 不支持 type/disabled 参数。
     # 因此我们改为：按钮始终可点，但在点击后用 can_run 控制是否真正调用 API。
     start_clicked = st.button(
         "开始智能编码",
-        help="需同时填写 API Key 并上传非空 txt 文件；若不满足会提示你先补齐。",
+        help="需同时填写 API Key 并上传非空的支持格式文件；若不满足会提示你先补齐。",
     )
 
     # ---------- 点击按钮后：Spinner + 调用 API + 展示结果 ----------
     # 仅当用户点击，且（密钥 + 文件）齐全时才真正请求 API，避免误消耗额度
     if start_clicked and not can_run:
-        st.warning("请先填写侧边栏的 **DeepSeek API Key**，并上传内容非空的 **.txt** 访谈稿。")
+        st.warning("请先填写侧边栏的 **DeepSeek API Key**，并上传内容非空的支持格式访谈稿（.txt / .doc / .docx / .pdf）。")
 
     if start_clicked and can_run:
         with st.spinner("🧠 正在深度阅读访谈记录，请稍候..."):
             try:
-                result_df = run_deepseek_open_coding(api_key_input, interview_text)
+                result_df = run_deepseek_open_coding(
+                    api_key_input, interview_text, output_language
+                )
             except Exception as e:
                 st.error(f"调用失败：{e}")
                 st.stop()
